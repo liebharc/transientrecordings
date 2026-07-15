@@ -97,11 +97,17 @@ export function useRecorder(tuning: number, limitLength: number = -1) {
             // the recording chain below, so it never inherits its latency.
             source.connect(analyserNodeRef.current);
 
-            // Limiter safety net for the recorded copy only: a hard-clipped
-            // transient can't be fixed after the fact, so it has to run live
-            // during capture rather than as a post-process. It branches off
-            // `source` in parallel with the analyser tap above, so it adds no
-            // delay to the real-time pitch detection loop.
+            // Recording-only branch, in parallel with the analyser tap above
+            // so none of this touches the tuner's latency.
+            //
+            // A phone is often only ~50cm from the instrument, close enough
+            // to run hot. Clipping can't be fixed afterwards, but a quiet
+            // take can — polishRecordingForPlayback normalizes peak level
+            // back up — so a fixed pad here trades a little headroom for
+            // dynamics that survive untouched, and leaves the limiter/soft
+            // clip below as a rare-event net instead of routine compression.
+            const inputPad = audioContextRef.current.createGain();
+            inputPad.gain.value = 10 ** (-6 / 20); // -6dB
             const limiter = audioContextRef.current.createDynamicsCompressor();
             limiter.threshold.value = -6;
             limiter.knee.value = 0;
@@ -113,7 +119,8 @@ export function useRecorder(tuning: number, limitLength: number = -1) {
             softClip.oversample = "4x";
             const recordDest =
               audioContextRef.current.createMediaStreamDestination();
-            source.connect(limiter);
+            source.connect(inputPad);
+            inputPad.connect(limiter);
             limiter.connect(softClip);
             softClip.connect(recordDest);
 

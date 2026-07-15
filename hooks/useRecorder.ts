@@ -11,6 +11,10 @@ import { PitchDetector } from "pitchy";
 import { useWakeLock } from "./useWakeLock";
 import { getDifferenceInCents } from "@/lib/music";
 import { useOnExit } from "./useOnExit";
+import {
+  polishRecordingForPlayback,
+  createSoftClipCurve,
+} from "@/lib/audioPolish";
 
 const fftLength = 16 * 1024;
 const musicDetectionWindowSize = 100;
@@ -71,17 +75,62 @@ export function useRecorder(tuning: number, limitLength: number = -1) {
               audio: {
                 sampleRate: 44100,
                 channelCount: 1, // Mono assuming a single audio source
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
+                // The browser's own voice-call DSP (echo cancellation, noise
+                // suppression, AGC) works against music: it chases speech,
+                // not tone. Disabling it doesn't cost latency — it removes
+                // processing — so it's safe for the live tuner too.
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
               },
             });
-            mediaRecorderRef.current = new MediaRecorder(stream, {
-              audioBitsPerSecond: 128000,
-            });
+
+            // Real-time processing setup
+            audioContextRef.current = new AudioContext();
+            const source =
+              audioContextRef.current.createMediaStreamSource(stream);
+
+            analyserNodeRef.current = audioContextRef.current.createAnalyser();
+            analyserNodeRef.current.fftSize = fftLength;
+
+            // Tuner/statistics tap: reads straight off `source`, untouched by
+            // the recording chain below, so it never inherits its latency.
+            source.connect(analyserNodeRef.current);
+
+            // Limiter safety net for the recorded copy only: a hard-clipped
+            // transient can't be fixed after the fact, so it has to run live
+            // during capture rather than as a post-process. It branches off
+            // `source` in parallel with the analyser tap above, so it adds no
+            // delay to the real-time pitch detection loop.
+            const limiter = audioContextRef.current.createDynamicsCompressor();
+            limiter.threshold.value = -6;
+            limiter.knee.value = 0;
+            limiter.ratio.value = 20;
+            limiter.attack.value = 0.001;
+            limiter.release.value = 0.1;
+            const softClip = audioContextRef.current.createWaveShaper();
+            softClip.curve = createSoftClipCurve();
+            softClip.oversample = "4x";
+            const recordDest =
+              audioContextRef.current.createMediaStreamDestination();
+            source.connect(limiter);
+            limiter.connect(softClip);
+            softClip.connect(recordDest);
+
+            const options: MediaRecorderOptions = {
+              audioBitsPerSecond: 256000,
+            };
+            if (
+              typeof MediaRecorder.isTypeSupported === "function" &&
+              MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+            ) {
+              options.mimeType = "audio/webm;codecs=opus";
+            }
+            const mr = new MediaRecorder(recordDest.stream, options);
+            mediaRecorderRef.current = mr;
             const chunks: Blob[] = [];
 
-            mediaRecorderRef.current.ondataavailable = (e) => {
+            mr.ondataavailable = (e) => {
               if (limitLength === 0) {
                 return;
               }
@@ -93,12 +142,10 @@ export function useRecorder(tuning: number, limitLength: number = -1) {
               }
             };
 
-            mediaRecorderRef.current.onstop = async () => {
-              const blob = new Blob(chunks, { type: "audio/wav" });
-              if (audioElementRef.current) {
-                audioElementRef.current.src = URL.createObjectURL(blob);
-              }
-              setRecordedBlob(blob);
+            mr.onstop = async () => {
+              const rawBlob = new Blob(chunks, {
+                type: mr.mimeType || "audio/webm",
+              });
 
               stream.getTracks().forEach((track) => {
                 track.stop();
@@ -109,17 +156,16 @@ export function useRecorder(tuning: number, limitLength: number = -1) {
                 await audioContextRef.current.close();
                 audioContextRef.current = null;
               }
+
+              // Perceptual EQ/loudness pass for the take the user listens
+              // back to and shares. Runs after recording stops, so it never
+              // touches the live tuner path above.
+              const blob = await polishRecordingForPlayback(rawBlob);
+              if (audioElementRef.current) {
+                audioElementRef.current.src = URL.createObjectURL(blob);
+              }
+              setRecordedBlob(blob);
             };
-
-            // Real-time processing setup
-            audioContextRef.current = new AudioContext();
-            const source =
-              audioContextRef.current.createMediaStreamSource(stream);
-
-            analyserNodeRef.current = audioContextRef.current.createAnalyser();
-            analyserNodeRef.current.fftSize = fftLength;
-
-            source.connect(analyserNodeRef.current);
           }
 
           setTotalDuration(0);
